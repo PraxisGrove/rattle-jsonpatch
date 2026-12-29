@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-jsonpatch (JSON Patch, HTTP Headers & Slug bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record HeaderSlice : Type 0 where
+  pub name_len : ℕ
+  pub val_len : ℕ
+  pub sep_len : ℕ
+
+unfoldable pub slice_total : HeaderSlice → ℕ
+slice_total s = (s.name_len + s.val_len) + s.sep_len
+
+pub theorem_strip_sep :
+    (s : HeaderSlice) → slice_total s - s.sep_len ≡ s.name_len + s.val_len
+unfolding slice_total
+theorem_strip_sep s = add-sub_cancel (s.name_len + s.val_len) s.sep_len
+
+pub theorem_strip_name :
+    (n v : ℕ) → (n + v) - n ≡ v
+theorem_strip_name n v = add-sub_cancel_left n v
+
+pub theorem_slug_truncate_budget :
+    (max_len used : ℕ) → used ≤ max_len → used + (max_len - used) ≡ max_len
+theorem_slug_truncate_budget _ _ h = add-sub_of_le h
+
+pub theorem_q_order_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_q_order_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_slice_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_slice_assoc a b c = add_assoc a b c

@@ -1,0 +1,6 @@
+{
+  "name": "rattle_jsonpatch_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

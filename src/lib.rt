@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-jsonpatch`: Production-Grade Pure-Rattle RFC 6901 JSON Pointer, RFC 6902 JSON Patch
+//! & RFC 7396 JSON Merge Patch Engine.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Self-contained `JsonVal` DOM parser & canonical deterministic JSON serializer
+//! - Complete **RFC 6901 JSON Pointer** (`~0`/`~1` unescaping/escaping, root `""`, array index & `-`)
+//! - Atomic **RFC 6902 JSON Patch** (`add`, `remove`, `replace`, `move`, `copy`, `test`) with
+//!   full transactional rollback on any failing operation and strict cycle-preventing `move`
+//! - **RFC 7396 JSON Merge Patch** (`merge_patch`) and structural `diff_json(from, to)` generator.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<JsonVal>),
+    Object(BTreeMap<String, JsonVal>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatchError {
+    ParseError(String),
+    InvalidPointer(String),
+    PathNotFound(String),
+    IndexOutOfBounds(String),
+    TestFailed(String),
+    InvalidMoveIntoSelf,
+    MissingField(String),
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl JsonVal {
+    pub fn to_json(&self) -> String {
+        match self {
+            JsonVal::Null => String::from("null"),
+            JsonVal::Bool(b) => String::from(if *b { "true" } else { "false" }),
+            JsonVal::Int(n) => format!("{}", n),
+            JsonVal::Float(f) => format!("{}", f),
+            JsonVal::Str(s) => escape_json_str(s),
+            JsonVal::Array(arr) => {
+                let parts: Vec<String> = arr.iter().map(|v| v.to_json()).collect();
+                format!("[{}]", parts.join(","))
+            }
+            JsonVal::Object(map) => {
+                let parts: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", escape_json_str(k), v.to_json()))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+        }
+    }
+
+    pub fn parse(src: &str) -> Result<JsonVal, PatchError> {
+        let mut p = Parser { s: src, b: src.as_bytes(), pos: 0 };
+        let v = p.parse_val(0)?;
+        p.skip_ws();
+        if p.pos != p.b.len() {
+            return Err(PatchError::ParseError(String::from("trailing bytes")));
+        }
+        Ok(v)
+    }
+}
+
+struct Parser<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.b.len() && self.b[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, PatchError> {
+        if depth > 64 {
+            return Err(PatchError::ParseError(String::from("max nesting depth exceeded")));
+        }
+        self.skip_ws();
+        if self.pos >= self.b.len() {
+            return Err(PatchError::ParseError(String::from("unexpected EOF")));
+        }
+        match self.b[self.pos] {
+            b'n' => {
+                if self.s[self.pos..].starts_with("null") {
+                    self.pos += 4;
+                    Ok(JsonVal::Null)
+                } else {
+                    Err(PatchError::ParseError(String::from("expected null")))
+                }
+            }
+            b't' => {
+                if self.s[self.pos..].starts_with("true") {
+                    self.pos += 4;
+                    Ok(JsonVal::Bool(true))
+                } else {
+                    Err(PatchError::ParseError(String::from("expected true")))
+                }
+            }
+            b'f' => {
+                if self.s[self.pos..].starts_with("false") {
+                    self.pos += 5;
+                    Ok(JsonVal::Bool(false))
+                } else {
+                    Err(PatchError::ParseError(String::from("expected false")))
+                }
+            }
+            b'"' => Ok(JsonVal::Str(self.parse_str()?)),
+            b'[' => self.parse_arr(depth + 1),
+            b'{' => self.parse_obj(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_num(),
+            _ => Err(PatchError::ParseError(String::from("unexpected token"))),
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, PatchError> {
+        self.pos += 1; // skip '"'
+        let mut out = String::new();
+        while self.pos < self.b.len() {
+            let c = self.b[self.pos];
+            if c == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if c == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.b.len() {
+                    return Err(PatchError::ParseError(String::from("truncated escape")));
+                }
+                match self.b[self.pos] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => out.push(other as char),
+                }
+                self.pos += 1;
+            } else {
+                let ch = self.s[self.pos..].chars().next().ok_or_else(|| PatchError::ParseError(String::from("utf8")))?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err(PatchError::ParseError(String::from("unterminated string")))
+    }
+
+    fn parse_num(&mut self) -> Result<JsonVal, PatchError> {
+        let start = self.pos;
+        if self.b[self.pos] == b'-' { self.pos += 1; }
+        let mut is_float = false;
+        while self.pos < self.b.len() {
+            match self.b[self.pos] {
+                b'0'..=b'9' => self.pos += 1,
+                b'.' | b'e' | b'E' | b'+' | b'-' => { is_float = true; self.pos += 1; }
+                _ => break,
+            }
+        }
+        let tok = &self.s[start..self.pos];
+        if is_float {
+            let f: f64 = tok.parse().map_err(|_| PatchError::ParseError(String::from("bad float")))?;
+            Ok(JsonVal::Float(f))
+        } else {
+            let i: i64 = tok.parse().map_err(|_| PatchError::ParseError(String::from("bad int")))?;
+            Ok(JsonVal::Int(i))
+        }
+    }
+
+    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, PatchError> {
+        self.pos += 1; // '['
+        let mut out = Vec::new();
+        self.skip_ws();
+        if self.pos < self.b.len() && self.b[self.pos] == b']' {
+            self.pos += 1;
+            return Ok(JsonVal::Array(out));
+        }
+        loop {
+            out.push(self.parse_val(depth)?);
+            self.skip_ws();
+            if self.pos >= self.b.len() {
+                return Err(PatchError::ParseError(String::from("unclosed array")));
+            }
+            if self.b[self.pos] == b']' {
+                self.pos += 1;
+                return Ok(JsonVal::Array(out));
+            }
+            if self.b[self.pos] != b',' {
+                return Err(PatchError::ParseError(String::from("expected ',' in array")));
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, PatchError> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.pos < self.b.len() && self.b[self.pos] == b'}' {
+            self.pos += 1;
+            return Ok(JsonVal::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.pos >= self.b.len() || self.b[self.pos] != b'"' {
+                return Err(PatchError::ParseError(String::from("expected object key")));
+            }
+            let k = self.parse_str()?;
+            self.skip_ws();
+            if self.pos >= self.b.len() || self.b[self.pos] != b':' {
+                return Err(PatchError::ParseError(String::from("expected ':'")));
+            }
+            self.pos += 1;
+            let v = self.parse_val(depth)?;
+            map.insert(k, v);
+            self.skip_ws();
+            if self.pos >= self.b.len() {
+                return Err(PatchError::ParseError(String::from("unclosed object")));
+            }
+            if self.b[self.pos] == b'}' {
+                self.pos += 1;
+                return Ok(JsonVal::Object(map));
+            }
+            if self.b[self.pos] != b',' {
+                return Err(PatchError::ParseError(String::from("expected ',' in object")));
+            }
+            self.pos += 1;
+        }
+    }
+}
+
+/// Escapes a single RFC 6901 JSON Pointer reference token (`~` -> `~0`, `/` -> `~1`).
+pub fn escape_pointer_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for ch in token.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parses an RFC 6901 JSON Pointer string into unescaped reference tokens.
+pub fn parse_pointer(ptr: &str) -> Result<Vec<String>, PatchError> {
+    if ptr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !ptr.starts_with('/') {
+        return Err(PatchError::InvalidPointer(String::from(ptr)));
+    }
+    let mut tokens = Vec::new();
+    for raw in ptr[1..].split('/') {
+        let mut tok = String::with_capacity(raw.len());
+        let b = raw.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'~' {
+                if i + 1 >= b.len() {
+                    return Err(PatchError::InvalidPointer(String::from(ptr)));
+                }
+                match b[i + 1] {
+                    b'0' => tok.push('~'),
+                    b'1' => tok.push('/'),
+                    _ => return Err(PatchError::InvalidPointer(String::from(ptr))),
+                }
+                i += 2;
+            } else {
+                let ch = raw[i..].chars().next().unwrap();
+                tok.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        tokens.push(tok);
+    }
+    Ok(tokens)
+}
+
+fn parse_array_index(tok: &str) -> Result<usize, PatchError> {
+    if tok.len() > 1 && tok.starts_with('0') {
+        return Err(PatchError::InvalidPointer(String::from(tok)));
+    }
+    tok.parse::<usize>().map_err(|_| PatchError::InvalidPointer(String::from(tok)))
+}
+
+/// Evaluates an RFC 6901 JSON Pointer against `doc`, returning a shared reference if found.
+pub fn pointer_get<'a>(doc: &'a JsonVal, ptr: &str) -> Result<&'a JsonVal, PatchError> {
+    let tokens = parse_pointer(ptr)?;
+    let mut cur = doc;
+    for tok in &tokens {
+        match cur {
+            JsonVal::Object(map) => {
+                cur = map.get(tok).ok_or_else(|| PatchError::PathNotFound(String::from(ptr)))?;
+            }
+            JsonVal::Array(arr) => {
+                let idx = parse_array_index(tok)?;
+                cur = arr.get(idx).ok_or_else(|| PatchError::IndexOutOfBounds(String::from(ptr)))?;
+            }
+            _ => return Err(PatchError::PathNotFound(String::from(ptr))),
+        }
+    }
+    Ok(cur)
+}
+
+fn pointer_parent_mut<'a>(doc: &'a mut JsonVal, tokens: &[String], full_ptr: &str) -> Result<&'a mut JsonVal, PatchError> {
+    let mut cur = doc;
+    for tok in &tokens[..tokens.len() - 1] {
+        match cur {
+            JsonVal::Object(map) => {
+                cur = map.get_mut(tok).ok_or_else(|| PatchError::PathNotFound(String::from(full_ptr)))?;
+            }
+            JsonVal::Array(arr) => {
+                let idx = parse_array_index(tok)?;
+                cur = arr.get_mut(idx).ok_or_else(|| PatchError::IndexOutOfBounds(String::from(full_ptr)))?;
+            }
+            _ => return Err(PatchError::PathNotFound(String::from(full_ptr))),
+        }
+    }
+    Ok(cur)
+}
+
+fn op_add(doc: &mut JsonVal, ptr: &str, val: JsonVal) -> Result<(), PatchError> {
+    let tokens = parse_pointer(ptr)?;
+    if tokens.is_empty() {
+        *doc = val;
+        return Ok(());
+    }
+    let last = tokens.last().unwrap().clone();
+    let parent = pointer_parent_mut(doc, &tokens, ptr)?;
+    match parent {
+        JsonVal::Object(map) => {
+            map.insert(last, val);
+            Ok(())
+        }
+        JsonVal::Array(arr) => {
+            if last == "-" {
+                arr.push(val);
+                Ok(())
+            } else {
+                let idx = parse_array_index(&last)?;
+                if idx > arr.len() {
+                    return Err(PatchError::IndexOutOfBounds(String::from(ptr)));
+                }
+                arr.insert(idx, val);
+                Ok(())
+            }
+        }
+        _ => Err(PatchError::PathNotFound(String::from(ptr))),
+    }
+}
+
+fn op_remove(doc: &mut JsonVal, ptr: &str) -> Result<JsonVal, PatchError> {
+    let tokens = parse_pointer(ptr)?;
+    if tokens.is_empty() {
+        return Err(PatchError::InvalidPointer(String::from("cannot remove root")));
+    }
+    let last = tokens.last().unwrap().clone();
+    let parent = pointer_parent_mut(doc, &tokens, ptr)?;
+    match parent {
+        JsonVal::Object(map) => map.remove(&last).ok_or_else(|| PatchError::PathNotFound(String::from(ptr))),
+        JsonVal::Array(arr) => {
+            let idx = parse_array_index(&last)?;
+            if idx >= arr.len() {
+                return Err(PatchError::IndexOutOfBounds(String::from(ptr)));
+            }
+            Ok(arr.remove(idx))
+        }
+        _ => Err(PatchError::PathNotFound(String::from(ptr))),
+    }
+}
+
+fn op_replace(doc: &mut JsonVal, ptr: &str, val: JsonVal) -> Result<(), PatchError> {
+    let tokens = parse_pointer(ptr)?;
+    if tokens.is_empty() {
+        *doc = val;
+        return Ok(());
+    }
+    let last = tokens.last().unwrap().clone();
+    let parent = pointer_parent_mut(doc, &tokens, ptr)?;
+    match parent {
+        JsonVal::Object(map) => {
+            if !map.contains_key(&last) {
+                return Err(PatchError::PathNotFound(String::from(ptr)));
+            }
+            map.insert(last, val);
+            Ok(())
+        }
+        JsonVal::Array(arr) => {
+            let idx = parse_array_index(&last)?;
+            if idx >= arr.len() {
+                return Err(PatchError::IndexOutOfBounds(String::from(ptr)));
+            }
+            arr[idx] = val;
+            Ok(())
+        }
+        _ => Err(PatchError::PathNotFound(String::from(ptr))),
+    }
+}
+
+/// RFC 6902 JSON Patch operation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatchOp {
+    Add { path: String, value: JsonVal },
+    Remove { path: String },
+    Replace { path: String, value: JsonVal },
+    Move { from: String, path: String },
+    Copy { from: String, path: String },
+    Test { path: String, value: JsonVal },
+}
+
+impl PatchOp {
+    pub fn to_json(&self) -> String {
+        match self {
+            PatchOp::Add { path, value } => format!("{{\"op\":\"add\",\"path\":{},\"value\":{}}}", escape_json_str(path), value.to_json()),
+            PatchOp::Remove { path } => format!("{{\"op\":\"remove\",\"path\":{}}}", escape_json_str(path)),
+            PatchOp::Replace { path, value } => format!("{{\"op\":\"replace\",\"path\":{},\"value\":{}}}", escape_json_str(path), value.to_json()),
+            PatchOp::Move { from, path } => format!("{{\"op\":\"move\",\"from\":{},\"path\":{}}}", escape_json_str(from), escape_json_str(path)),
+            PatchOp::Copy { from, path } => format!("{{\"op\":\"copy\",\"from\":{},\"path\":{}}}", escape_json_str(from), escape_json_str(path)),
+            PatchOp::Test { path, value } => format!("{{\"op\":\"test\",\"path\":{},\"value\":{}}}", escape_json_str(path), value.to_json()),
+        }
+    }
+}
+
+/// Atomically applies an RFC 6902 patch array to `doc`: if ANY operation fails, `doc` is NOT mutated.
+pub fn apply_patch(doc: &mut JsonVal, ops: &[PatchOp]) -> Result<(), PatchError> {
+    let mut staged = doc.clone();
+    for op in ops {
+        match op {
+            PatchOp::Add { path, value } => op_add(&mut staged, path, value.clone())?,
+            PatchOp::Remove { path } => { let _ = op_remove(&mut staged, path)?; }
+            PatchOp::Replace { path, value } => op_replace(&mut staged, path, value.clone())?,
+            PatchOp::Move { from, path } => {
+                // RFC 6902 §4.4: `from` MUST NOT be a proper prefix of `path`
+                if path.starts_with(from.as_str())
+                    && (path.len() > from.len() && (from.is_empty() || path.as_bytes()[from.len()] == b'/'))
+                {
+                    return Err(PatchError::InvalidMoveIntoSelf);
+                }
+                if from != path {
+                    let val = op_remove(&mut staged, from)?;
+                    op_add(&mut staged, path, val)?;
+                } else {
+                    let _ = pointer_get(&staged, from)?;
+                }
+            }
+            PatchOp::Copy { from, path } => {
+                let val = pointer_get(&staged, from)?.clone();
+                op_add(&mut staged, path, val)?;
+            }
+            PatchOp::Test { path, value } => {
+                let got = pointer_get(&staged, path)?;
+                if got != value {
+                    return Err(PatchError::TestFailed(String::from(path)));
+                }
+            }
+        }
+    }
+    *doc = staged;
+    Ok(())
+}
+
+/// RFC 7396 JSON Merge Patch (`null` object fields delete keys; nested objects merge recursively).
+pub fn merge_patch(target: &JsonVal, patch: &JsonVal) -> JsonVal {
+    match patch {
+        JsonVal::Object(p_map) => {
+            let mut out = match target {
+                JsonVal::Object(t_map) => t_map.clone(),
+                _ => BTreeMap::new(),
+            };
+            for (k, v) in p_map {
+                if *v == JsonVal::Null {
+                    out.remove(k);
+                } else if let Some(existing) = out.get(k) {
+                    let merged = merge_patch(existing, v);
+                    out.insert(k.clone(), merged);
+                } else {
+                    let merged = merge_patch(&JsonVal::Object(BTreeMap::new()), v);
+                    out.insert(k.clone(), merged);
+                }
+            }
+            JsonVal::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Computes a minimal structural RFC 6902 JSON Patch transforming `from` into `to`.
+pub fn diff_json(from: &JsonVal, to: &JsonVal) -> Vec<PatchOp> {
+    let mut ops = Vec::new();
+    diff_rec("", from, to, &mut ops);
+    ops
+}
+
+fn diff_rec(prefix: &str, a: &JsonVal, b: &JsonVal, out: &mut Vec<PatchOp>) {
+    if a == b {
+        return;
+    }
+    match (a, b) {
+        (JsonVal::Object(ma), JsonVal::Object(mb)) => {
+            for k in ma.keys() {
+                if !mb.contains_key(k) {
+                    out.push(PatchOp::Remove { path: format!("{}/{}", prefix, escape_pointer_token(k)) });
+                }
+            }
+            for (k, vb) in mb {
+                let child = format!("{}/{}", prefix, escape_pointer_token(k));
+                match ma.get(k) {
+                    Some(va) => diff_rec(&child, va, vb, out),
+                    None => out.push(PatchOp::Add { path: child, value: vb.clone() }),
+                }
+            }
+        }
+        _ => out.push(PatchOp::Replace { path: String::from(prefix), value: b.clone() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6901_pointer_escaping_and_resolution() {
+        let doc = JsonVal::parse(r#"{"a/b":1,"m~n":[10,20,30],"":{"nested":true}}"#).unwrap();
+        assert_eq!(pointer_get(&doc, "/a~1b").unwrap(), &JsonVal::Int(1));
+        assert_eq!(pointer_get(&doc, "/m~0n/2").unwrap(), &JsonVal::Int(30));
+        assert_eq!(pointer_get(&doc, "//nested").unwrap(), &JsonVal::Bool(true));
+        assert!(pointer_get(&doc, "missing_leading_slash").is_err());
+        assert!(pointer_get(&doc, "/m~0n/01").is_err()); // leading zero prohibited by RFC 6901
+    }
+
+    #[test]
+    fn rfc6902_add_remove_replace_move_copy_and_test() {
+        let mut doc = JsonVal::parse(r#"{"fee_bps":10,"limits":{"rpm":100},"tags":["spot"]}"#).unwrap();
+        let ops = vec![
+            PatchOp::Test { path: String::from("/fee_bps"), value: JsonVal::Int(10) },
+            PatchOp::Replace { path: String::from("/fee_bps"), value: JsonVal::Int(15) },
+            PatchOp::Add { path: String::from("/tags/-"), value: JsonVal::Str(String::from("verified")) },
+            PatchOp::Copy { from: String::from("/limits/rpm"), path: String::from("/limits/burst") },
+            PatchOp::Move { from: String::from("/limits/rpm"), path: String::from("/rpm_cap") },
+            PatchOp::Remove { path: String::from("/tags/0") },
+        ];
+        apply_patch(&mut doc, &ops).unwrap();
+        assert_eq!(pointer_get(&doc, "/fee_bps").unwrap(), &JsonVal::Int(15));
+        assert_eq!(pointer_get(&doc, "/rpm_cap").unwrap(), &JsonVal::Int(100));
+        assert_eq!(pointer_get(&doc, "/limits/burst").unwrap(), &JsonVal::Int(100));
+        assert_eq!(pointer_get(&doc, "/tags/0").unwrap(), &JsonVal::Str(String::from("verified")));
+    }
+
+    #[test]
+    fn atomic_rollback_preserves_original_document_on_test_failure() {
+        let mut doc = JsonVal::parse(r#"{"version":1,"active":true}"#).unwrap();
+        let orig = doc.clone();
+        let ops = vec![
+            PatchOp::Replace { path: String::from("/version"), value: JsonVal::Int(2) },
+            PatchOp::Test { path: String::from("/active"), value: JsonVal::Bool(false) }, // fails!
+        ];
+        assert!(matches!(apply_patch(&mut doc, &ops), Err(PatchError::TestFailed(_))));
+        assert_eq!(doc, orig); // atomically untouched
+    }
+
+    #[test]
+    fn rejects_move_into_proper_descendant_and_out_of_bounds_index() {
+        let mut doc = JsonVal::parse(r#"{"a":{"b":1},"arr":[10]}"#).unwrap();
+        let bad_move = vec![PatchOp::Move { from: String::from("/a"), path: String::from("/a/b/c") }];
+        assert_eq!(apply_patch(&mut doc, &bad_move), Err(PatchError::InvalidMoveIntoSelf));
+
+        let bad_idx = vec![PatchOp::Add { path: String::from("/arr/5"), value: JsonVal::Int(99) }];
+        assert!(matches!(apply_patch(&mut doc, &bad_idx), Err(PatchError::IndexOutOfBounds(_))));
+    }
+
+    #[test]
+    fn rfc7396_merge_patch_adds_updates_and_deletes_nulls() {
+        let target = JsonVal::parse(r#"{"title":"Goodbye!","author":{"givenName":"John","familyName":"Doe"},"tags":["example","sample"],"content":"This will be unchanged"}"#).unwrap();
+        let patch = JsonVal::parse(r#"{"title":"Hello!","phoneNumber":"+01-123-456-7890","author":{"familyName":null},"tags":["example"]}"#).unwrap();
+        let merged = merge_patch(&target, &patch);
+        assert_eq!(pointer_get(&merged, "/title").unwrap(), &JsonVal::Str(String::from("Hello!")));
+        assert!(pointer_get(&merged, "/author/familyName").is_err());
+        assert_eq!(pointer_get(&merged, "/author/givenName").unwrap(), &JsonVal::Str(String::from("John")));
+        assert_eq!(pointer_get(&merged, "/content").unwrap(), &JsonVal::Str(String::from("This will be unchanged")));
+    }
+
+    #[test]
+    fn structural_diff_json_roundtrips_arbitrary_nested_objects() {
+        let a = JsonVal::parse(r#"{"fee":10,"old":true,"nested":{"x/y":1,"keep":"ok"}}"#).unwrap();
+        let b = JsonVal::parse(r#"{"fee":12,"added":[1,2],"nested":{"x/y":2,"keep":"ok"}}"#).unwrap();
+        let ops = diff_json(&a, &b);
+        assert!(!ops.is_empty());
+        let mut applied = a.clone();
+        apply_patch(&mut applied, &ops).unwrap();
+        assert_eq!(applied, b);
+    }
+}
